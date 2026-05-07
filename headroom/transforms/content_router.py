@@ -51,6 +51,14 @@ from .content_detector import ContentType, DetectionResult
 
 logger = logging.getLogger(__name__)
 
+def _log_detection_raw(content: str) -> None:
+    """Emit raw payload logs for detector debugging."""
+    logger.info(
+        "content_router.detect.raw chars=%d content=%r",
+        len(content),
+        content,
+    )
+
 
 def _detect_content(content: str) -> DetectionResult:
     """Detect content type via the Rust detection chain.
@@ -66,6 +74,37 @@ def _detect_content(content: str) -> DetectionResult:
     only consumed `.content_type` from it; the strategy mapping in
     `_strategy_from_detection` keys off that field alone.
     """
+    _log_detection_raw(content)
+
+    try:
+        from headroom._core import detect_content_type_debug as _rust_detect_debug
+
+        debug = _rust_detect_debug(content)
+        raw_type = str(debug.get("content_type", "text"))
+        content_type = ContentType(raw_type)
+        logger.info(
+            "content_router.detect.trace path=%s tier1_status=%s tier1_type=%s "
+            "tier1_error=%s tier2_checked=%s tier2_is_diff=%s final=%s chars=%d",
+            debug.get("path", ""),
+            debug.get("tier1_status", ""),
+            debug.get("tier1_type", ""),
+            debug.get("tier1_error", ""),
+            debug.get("tier2_checked", False),
+            debug.get("tier2_is_diff", False),
+            raw_type,
+            len(content),
+        )
+        return DetectionResult(
+            content_type=content_type,
+            confidence=float(debug.get("confidence", 1.0)),
+            metadata={"path": str(debug.get("path", ""))},
+        )
+    except Exception as e:
+        logger.warning(
+            "content_router.detect.trace_failed error=%s; falling back to detect_content_type",
+            e,
+        )
+
     from headroom._core import detect_content_type as _rust_detect
 
     rust_result = _rust_detect(content)
@@ -806,11 +845,23 @@ class ContentRouter(Transform):
         """
         # 1. Check for mixed content
         if is_mixed_content(content):
+            logger.info(
+                "content_router.strategy mixed=true final=%s chars=%d",
+                CompressionStrategy.MIXED.value,
+                len(content),
+            )
             return CompressionStrategy.MIXED
 
         # 2. Detect content type from content itself
         detection = _detect_content(content)
-        return self._strategy_from_detection(detection)
+        strategy = self._strategy_from_detection(detection)
+        logger.info(
+            "content_router.strategy mixed=false content_type=%s confidence=%.3f final=%s",
+            detection.content_type.value,
+            detection.confidence,
+            strategy.value,
+        )
+        return strategy
 
     def _strategy_from_detection(self, detection: Any) -> CompressionStrategy:
         """Get strategy from content detection result.
@@ -838,6 +889,12 @@ class ContentRouter(Transform):
             strategy == CompressionStrategy.CODE_AWARE
             and not self.config.prefer_code_aware_for_code
         ):
+            logger.info(
+                "content_router.strategy.override reason=prefer_code_aware_disabled "
+                "from=%s to=%s",
+                CompressionStrategy.CODE_AWARE.value,
+                CompressionStrategy.KOMPRESS.value,
+            )
             strategy = CompressionStrategy.KOMPRESS
 
         return strategy

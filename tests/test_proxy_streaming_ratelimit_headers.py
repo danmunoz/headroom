@@ -397,3 +397,38 @@ class TestStreamingRatelimitHeaderForwarding:
 
         assert attempts["count"] == 2
         assert chunks
+
+    def test_parse_sse_usage_openai_responses_shape(self):
+        """OpenAI Responses/Codex streams carry usage under response.usage."""
+        proxy = self._create_mock_proxy()
+        stream_state = {
+            "sse_buffer": bytearray(
+                b'event: response.completed\n'
+                b'data: {"type":"response.completed","response":{"usage":{"input_tokens":321,'
+                b'"output_tokens":45,"input_tokens_details":{"cached_tokens":12}}}}\n\n'
+            )
+        }
+
+        usage = HeadroomProxy._parse_sse_usage_from_buffer(proxy, stream_state, "openai")
+        assert usage == {
+            "input_tokens": 321,
+            "output_tokens": 45,
+            "cache_read_input_tokens": 12,
+        }
+
+    def test_parse_sse_usage_openai_chat_completions_shape(self):
+        """Legacy OpenAI Chat Completions usage shape stays supported."""
+        proxy = self._create_mock_proxy()
+        stream_state = {
+            "sse_buffer": bytearray(
+                b'data: {"usage":{"prompt_tokens":9,"completion_tokens":4,'
+                b'"prompt_tokens_details":{"cached_tokens":2}}}\n\n'
+            )
+        }
+
+        usage = HeadroomProxy._parse_sse_usage_from_buffer(proxy, stream_state, "openai")
+        assert usage == {
+            "input_tokens": 9,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 2,
+        }

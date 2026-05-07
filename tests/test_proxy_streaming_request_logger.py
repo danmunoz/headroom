@@ -172,3 +172,28 @@ async def test_finalize_stream_response_no_op_when_logger_disabled():
         stream_state=_stream_state(),
         start_time=0.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_finalize_stream_response_uses_openai_stream_usage_input_tokens():
+    proxy = _build_proxy_with_real_logger(log_full_messages=False)
+    stream_state = _stream_state(output_tokens=7)
+    stream_state["input_tokens"] = 1234
+
+    await proxy._finalize_stream_response(
+        body={"input": [{"type": "message", "role": "user", "content": "hi"}]},
+        provider="openai",
+        model="gpt-5.4",
+        request_id="req-stream-openai-1",
+        original_tokens=1400,
+        optimized_tokens=900,
+        tokens_saved=500,
+        transforms_applied=["openai_responses_live_zone"],
+        optimization_latency=5.0,
+        stream_state=stream_state,
+        start_time=0.0,
+    )
+
+    kwargs = proxy.metrics.record_request.await_args.kwargs
+    assert kwargs["input_tokens"] == 1234
+    assert kwargs["uncached_input_tokens"] == 1234

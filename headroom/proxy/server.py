@@ -223,9 +223,22 @@ def _check_rust_core() -> tuple[str, str | None]:
     """
     require = os.environ.get(_RUST_CORE_REQUIRED_ENV, "true").strip().lower() != "false"
     try:
-        from headroom._core import hello as _rust_hello
+        import headroom._core as _core
 
-        marker = _rust_hello()
+        marker = _core.hello()
+        # Compatibility: older wheels may not expose newer responses
+        # compressor symbols. Keep proxy startable; request path will
+        # no-op compression when symbol missing.
+        _has_responses_compressor = any(
+            callable(getattr(_core, name, None))
+            for name in ("compress_openai_responses_live_zone", "compress_openai_responses_request")
+        )
+        if not _has_responses_compressor:
+            logger.warning(
+                "event=rust_core_partial marker=%r missing_symbol=responses_compressor "
+                "mode=compat_startup",
+                marker,
+            )
     except Exception as exc:  # ImportError, but also any init-time PyO3 failure
         reason = f"{type(exc).__name__}: {exc}"
         if not require:

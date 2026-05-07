@@ -50,6 +50,682 @@ RESPONSES_CONTEXT_SEARCH_TIMEOUT_SECONDS = 2.0
 # accept) but short enough to bound the damage from a hung peer.
 WS_FIRST_FRAME_TIMEOUT_SECONDS = 60.0
 
+_RUST_RESPONSES_COMPRESSOR: Any | None = None
+_RUST_RESPONSES_COMPRESSOR_RESOLVED = False
+_RESPONSES_OUTPUT_MIN_BYTES = 819
+
+
+def _responses_content_threshold_bytes(content_type: str) -> int | None:
+    """Mirror Rust live-zone thresholds for RESPDBG diagnostics."""
+    thresholds = {
+        "json_array": 1024,
+        "build": 512,
+        "search": 1024,
+        "diff": 1024,
+        "source_code": 2048,
+        "text": 5120,
+        "html": 5120,
+    }
+    return thresholds.get(content_type)
+
+
+def _responses_compressor_route(content_type: str) -> str:
+    """Best-effort route label matching the Rust dispatcher."""
+    routes = {
+        "json_array": "smart_crusher",
+        "build": "log_compressor",
+        "search": "search_compressor",
+        "diff": "diff_compressor",
+        "source_code": "noop_source_code",
+        "text": "noop_plain_text",
+        "html": "noop_html",
+    }
+    return routes.get(content_type, "unknown")
+
+
+def _responses_python_fallback_threshold_bytes(content_type: str, *, is_output_item: bool) -> int:
+    """Thresholds for Python-only Responses fallback.
+
+    Keep user-message text conservative, but allow live-zone output items to
+    hit Kompress once they clear the live-zone output floor. Those tool/result
+    items are the dominant missed cases in Codex subscription traces.
+    """
+    if is_output_item and content_type in {"text", "source_code"}:
+        return _RESPONSES_OUTPUT_MIN_BYTES
+    return _responses_content_threshold_bytes(content_type) or _RESPONSES_OUTPUT_MIN_BYTES
+
+
+def _get_pipeline_content_router(pipeline: Any) -> Any | None:
+    """Best-effort access to the configured ContentRouter instance."""
+    transforms = getattr(pipeline, "transforms", None)
+    if not isinstance(transforms, list):
+        return None
+
+    for transform in transforms:
+        if transform.__class__.__name__ == "ContentRouter" and callable(
+            getattr(transform, "compress", None)
+        ):
+            return transform
+    return None
+
+
+def _responses_latest_user_query(body: dict[str, Any]) -> str:
+    """Extract the latest user text from a Responses request body."""
+    input_data = body.get("input")
+    if isinstance(input_data, str):
+        return input_data
+    if not isinstance(input_data, list):
+        return ""
+
+    for item in reversed(input_data):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "message" or item.get("role") != "user":
+            continue
+
+        content = item.get("content")
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            continue
+
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if str(part.get("type") or "") not in ("input_text", "output_text", "text"):
+                continue
+            text = part.get("text")
+            if isinstance(text, str):
+                return text
+    return ""
+
+
+def _responses_live_zone_text_candidates(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect mutable live-zone text candidates from a Responses body."""
+    items = body.get("input")
+    source_field = "input"
+    if not isinstance(items, list):
+        items = body.get("messages")
+        source_field = "messages"
+    if not isinstance(items, list):
+        return []
+
+    latest_idx: dict[str, int] = {}
+    for idx in range(len(items) - 1, -1, -1):
+        item = items[idx]
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "")
+        if item_type in (
+            "function_call_output",
+            "local_shell_call_output",
+            "apply_patch_call_output",
+        ) and item_type not in latest_idx:
+            latest_idx[item_type] = idx
+        if (
+            item_type == "message"
+            and item.get("role") == "user"
+            and "message_user" not in latest_idx
+        ):
+            latest_idx["message_user"] = idx
+
+    candidates: list[dict[str, Any]] = []
+
+    for item_type in (
+        "function_call_output",
+        "local_shell_call_output",
+        "apply_patch_call_output",
+    ):
+        idx = latest_idx.get(item_type)
+        if idx is None:
+            continue
+        item = items[idx]
+        output = item.get("output") if isinstance(item, dict) else None
+        if isinstance(output, str):
+            candidates.append(
+                {
+                    "source_field": source_field,
+                    "type": item_type,
+                    "index": idx,
+                    "is_output_item": True,
+                    "container": item,
+                    "field": "output",
+                    "text": output,
+                }
+            )
+
+    msg_idx = latest_idx.get("message_user")
+    if msg_idx is None:
+        return candidates
+
+    msg = items[msg_idx]
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        candidates.append(
+            {
+                "source_field": source_field,
+                "type": "message_string",
+                "index": msg_idx,
+                "is_output_item": False,
+                "container": msg,
+                "field": "content",
+                "text": content,
+            }
+        )
+        return candidates
+
+    if not isinstance(content, list):
+        return candidates
+
+    for part_idx, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        part_type = str(part.get("type") or "")
+        if part_type not in ("input_text", "output_text", "text"):
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            candidates.append(
+                {
+                    "source_field": source_field,
+                    "type": f"message_{part_type}",
+                    "index": msg_idx,
+                    "part_index": part_idx,
+                    "is_output_item": False,
+                    "container": part,
+                    "field": "text",
+                    "text": text,
+                }
+            )
+            break
+
+    return candidates
+
+
+def _compress_responses_plain_text_live_zone(
+    *,
+    body: dict[str, Any],
+    model: str,
+    pipeline: Any,
+    tokenizer: Any,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Fallback live-zone compression for plain text / source code items.
+
+    Rust currently no-ops these content types on `/v1/responses`. This
+    Python fallback keeps the live-zone-only boundary but restores the
+    old ContentRouter's Kompress path for large text-like candidates.
+    """
+    router = _get_pipeline_content_router(pipeline)
+    if router is None:
+        return body, [], 0
+
+    try:
+        from headroom.transforms.content_detector import detect_content_type
+    except Exception:
+        return body, [], 0
+
+    context = _responses_latest_user_query(body)
+    modified = False
+    total_saved = 0
+    details: list[dict[str, Any]] = []
+
+    for candidate in _responses_live_zone_text_candidates(body):
+        text = candidate["text"]
+        if not isinstance(text, str) or not text.strip():
+            continue
+
+        detected = detect_content_type(text)
+        content_type = detected.content_type.value
+        if content_type not in {"text", "source_code"}:
+            continue
+
+        if candidate["is_output_item"] and len(text) < _RESPONSES_OUTPUT_MIN_BYTES:
+            continue
+
+        threshold = _responses_python_fallback_threshold_bytes(
+            content_type,
+            is_output_item=bool(candidate["is_output_item"]),
+        )
+        if len(text) < threshold:
+            continue
+
+        result = router.compress(text, context=context)
+        compressed = getattr(result, "compressed", None)
+        if not isinstance(compressed, str) or compressed == text:
+            continue
+
+        original_tokens = tokenizer.count_text(text)
+        compressed_tokens = tokenizer.count_text(compressed)
+        tokens_saved = original_tokens - compressed_tokens
+        if tokens_saved <= 0:
+            continue
+
+        candidate["container"][candidate["field"]] = compressed
+        modified = True
+        total_saved += tokens_saved
+        details.append(
+            {
+                "type": candidate["type"],
+                "index": candidate["index"],
+                "content_type": content_type,
+                "strategy": getattr(getattr(result, "strategy_used", None), "value", "unknown"),
+                "text_len": len(text),
+                "compressed_len": len(compressed),
+                "threshold_bytes_used": threshold,
+                "tokens_before": original_tokens,
+                "tokens_after": compressed_tokens,
+                "tokens_saved": tokens_saved,
+            }
+        )
+
+    if not modified:
+        return body, [], 0
+    return body, details, total_saved
+
+
+def _count_openai_responses_content_tokens(content: Any, tokenizer: Any) -> int:
+    """Best-effort token count for Responses `message.content`."""
+    if isinstance(content, str):
+        return tokenizer.count_text(content)
+    if not isinstance(content, list):
+        return tokenizer.count_text(json.dumps(content, ensure_ascii=False))
+
+    total = 0
+    for part in content:
+        if isinstance(part, str):
+            total += tokenizer.count_text(part)
+            continue
+        if not isinstance(part, dict):
+            total += tokenizer.count_text(json.dumps(part, ensure_ascii=False))
+            continue
+
+        part_type = str(part.get("type") or "")
+        if part_type in {"input_text", "output_text", "text"}:
+            text = part.get("text")
+            if isinstance(text, str):
+                total += tokenizer.count_text(text)
+            elif text is not None:
+                total += tokenizer.count_text(json.dumps(text, ensure_ascii=False))
+            continue
+
+        total += tokenizer.count_text(json.dumps(part, ensure_ascii=False))
+
+    return total
+
+
+def _count_openai_responses_item_tokens(item: Any, tokenizer: Any) -> int:
+    """Best-effort token count for one Responses `input[]` item."""
+    if isinstance(item, str):
+        return tokenizer.count_text(item)
+    if not isinstance(item, dict):
+        return tokenizer.count_text(json.dumps(item, ensure_ascii=False))
+
+    item_type = str(item.get("type") or "")
+
+    if item_type in {
+        "function_call_output",
+        "local_shell_call_output",
+        "apply_patch_call_output",
+    }:
+        output = item.get("output")
+        if isinstance(output, str):
+            return tokenizer.count_text(output)
+        return tokenizer.count_text(json.dumps(output, ensure_ascii=False))
+
+    if item_type == "message":
+        total = 0
+        role = item.get("role")
+        if isinstance(role, str):
+            total += tokenizer.count_text(role)
+        total += _count_openai_responses_content_tokens(item.get("content"), tokenizer)
+        return total
+
+    if item_type == "function_call":
+        total = 0
+        for field_name in ("name", "arguments", "call_id", "id"):
+            value = item.get(field_name)
+            if isinstance(value, str):
+                total += tokenizer.count_text(value)
+            elif value is not None:
+                total += tokenizer.count_text(json.dumps(value, ensure_ascii=False))
+        return total
+
+    return tokenizer.count_text(json.dumps(item, ensure_ascii=False))
+
+
+def _count_openai_responses_tokens(body: dict[str, Any], tokenizer: Any) -> int:
+    """Best-effort token count for OpenAI Responses request payloads."""
+    total = 0
+
+    instructions = body.get("instructions")
+    if isinstance(instructions, str):
+        total += tokenizer.count_text(instructions)
+    elif instructions is not None:
+        total += tokenizer.count_text(json.dumps(instructions, ensure_ascii=False))
+
+    input_data = body.get("input")
+    if isinstance(input_data, str):
+        total += tokenizer.count_text(input_data)
+    elif isinstance(input_data, list):
+        for item in input_data:
+            total += _count_openai_responses_item_tokens(item, tokenizer)
+    elif input_data is not None:
+        total += tokenizer.count_text(json.dumps(input_data, ensure_ascii=False))
+
+    return total
+
+
+def _get_rust_responses_compressor() -> Any | None:
+    """Resolve Responses live-zone compressor from `headroom._core` once."""
+    global _RUST_RESPONSES_COMPRESSOR, _RUST_RESPONSES_COMPRESSOR_RESOLVED
+    if _RUST_RESPONSES_COMPRESSOR_RESOLVED:
+        return _RUST_RESPONSES_COMPRESSOR
+    _RUST_RESPONSES_COMPRESSOR_RESOLVED = True
+    try:
+        import headroom._core as _core
+    except Exception as exc:
+        logger.warning("Rust core import failed for responses compression: %s", exc)
+        _RUST_RESPONSES_COMPRESSOR = None
+        return None
+
+    for name in ("compress_openai_responses_live_zone", "compress_openai_responses_request"):
+        fn = getattr(_core, name, None)
+        if callable(fn):
+            logger.info("[RESPDBG_V2] responses_compressor_resolved symbol=%s", name)
+            _RUST_RESPONSES_COMPRESSOR = fn
+            return fn
+
+    logger.warning(
+        "Rust core loaded but no responses compressor export found; "
+        "continuing without /v1/responses compression"
+    )
+    _RUST_RESPONSES_COMPRESSOR = None
+    return None
+
+
+def _responses_live_zone_debug_summary(body: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort debug summary for `/v1/responses` live-zone eligibility.
+
+    Temporary diagnostics tag: RESPDBG_V1.
+    """
+    items = body.get("input")
+    if not isinstance(items, list):
+        items = body.get("messages")
+    if not isinstance(items, list):
+        return {"items_present": False}
+
+    latest_idx: dict[str, int] = {}
+    for idx in range(len(items) - 1, -1, -1):
+        item = items[idx]
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("type") or "")
+        if t in (
+            "function_call_output",
+            "local_shell_call_output",
+            "apply_patch_call_output",
+        ) and t not in latest_idx:
+            latest_idx[t] = idx
+        if (
+            t == "message"
+            and item.get("role") == "user"
+            and "message_user" not in latest_idx
+        ):
+            latest_idx["message_user"] = idx
+
+    def _len_if_str(v: Any) -> int | None:
+        return len(v) if isinstance(v, str) else None
+
+    out: dict[str, Any] = {
+        "items_present": True,
+        "items_total": len(items),
+        "live_zone_indices": latest_idx,
+    }
+    for output_type in (
+        "function_call_output",
+        "local_shell_call_output",
+        "apply_patch_call_output",
+    ):
+        idx = latest_idx.get(output_type)
+        if idx is None:
+            continue
+        item = items[idx]
+        output = item.get("output") if isinstance(item, dict) else None
+        out[f"{output_type}_output_is_str"] = isinstance(output, str)
+        out[f"{output_type}_output_len"] = _len_if_str(output)
+
+    msg_idx = latest_idx.get("message_user")
+    if msg_idx is not None:
+        msg = items[msg_idx]
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str):
+            out["message_content_is_str"] = True
+            out["message_content_len"] = len(content)
+        elif isinstance(content, list):
+            out["message_content_is_array"] = True
+            out["message_content_parts"] = len(content)
+            text_parts: list[int] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                part_type = str(part.get("type") or "")
+                if part_type in ("input_text", "output_text", "text"):
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        text_parts.append(len(text))
+            if text_parts:
+                out["message_text_part_lengths"] = text_parts
+                out["message_text_part_max_len"] = max(text_parts)
+    return out
+
+
+def _responses_live_zone_debug_hints(body: dict[str, Any]) -> dict[str, Any]:
+    """Detailed gate-level hints for `/v1/responses` compression.
+
+    Temporary diagnostics tag: RESPDBG_V2.
+    """
+    items = body.get("input")
+    source_field = "input"
+    if not isinstance(items, list):
+        items = body.get("messages")
+        source_field = "messages"
+    if not isinstance(items, list):
+        return {
+            "items_present": False,
+            "reason_hint": "missing_items_array",
+        }
+
+    latest_idx: dict[str, int] = {}
+    for idx in range(len(items) - 1, -1, -1):
+        item = items[idx]
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("type") or "")
+        if t in (
+            "function_call_output",
+            "local_shell_call_output",
+            "apply_patch_call_output",
+        ) and t not in latest_idx:
+            latest_idx[t] = idx
+        if (
+            t == "message"
+            and item.get("role") == "user"
+            and "message_user" not in latest_idx
+        ):
+            latest_idx["message_user"] = idx
+
+    candidates: list[dict[str, Any]] = []
+    output_candidates = 0
+    output_candidates_passing_floor = 0
+
+    for output_type in (
+        "function_call_output",
+        "local_shell_call_output",
+        "apply_patch_call_output",
+    ):
+        idx = latest_idx.get(output_type)
+        if idx is None:
+            continue
+        output_candidates += 1
+        item = items[idx]
+        output = item.get("output") if isinstance(item, dict) else None
+        output_len = len(output) if isinstance(output, str) else None
+        detected_content_type: str | None = None
+        detected_confidence: float | None = None
+        compressor_route: str | None = None
+        content_threshold_bytes: int | None = None
+        passes_content_threshold: bool | None = None
+        if isinstance(output, str):
+            try:
+                from headroom.transforms.content_detector import detect_content_type
+
+                detected = detect_content_type(output)
+                detected_content_type = detected.content_type.value
+                detected_confidence = round(float(detected.confidence), 4)
+                compressor_route = _responses_compressor_route(detected_content_type)
+                content_threshold_bytes = _responses_content_threshold_bytes(
+                    detected_content_type
+                )
+                passes_content_threshold = (
+                    output_len >= content_threshold_bytes
+                    if isinstance(output_len, int) and isinstance(content_threshold_bytes, int)
+                    else None
+                )
+            except Exception:
+                pass
+        passes_floor = bool(
+            isinstance(output_len, int) and output_len >= _RESPONSES_OUTPUT_MIN_BYTES
+        )
+        if passes_floor:
+            output_candidates_passing_floor += 1
+        candidates.append(
+            {
+                "type": output_type,
+                "index": idx,
+                "is_output_item": True,
+                "text_len": output_len,
+                "output_floor_bytes": _RESPONSES_OUTPUT_MIN_BYTES,
+                "passes_output_floor": passes_floor,
+                "detected_content_type": detected_content_type,
+                "detected_confidence": detected_confidence,
+                "compressor_route": compressor_route,
+                "content_threshold_bytes": content_threshold_bytes,
+                "passes_content_threshold": passes_content_threshold,
+            }
+        )
+
+    msg_idx = latest_idx.get("message_user")
+    if msg_idx is not None:
+        msg = items[msg_idx]
+        content = msg.get("content") if isinstance(msg, dict) else None
+        detected_content_type: str | None = None
+        detected_confidence: float | None = None
+        compressor_route: str | None = None
+        content_threshold_bytes: int | None = None
+        passes_content_threshold: bool | None = None
+        if isinstance(content, str):
+            try:
+                from headroom.transforms.content_detector import detect_content_type
+
+                detected = detect_content_type(content)
+                detected_content_type = detected.content_type.value
+                detected_confidence = round(float(detected.confidence), 4)
+                compressor_route = _responses_compressor_route(detected_content_type)
+                content_threshold_bytes = _responses_content_threshold_bytes(detected_content_type)
+                passes_content_threshold = (
+                    len(content) >= content_threshold_bytes
+                    if isinstance(content_threshold_bytes, int)
+                    else None
+                )
+            except Exception:
+                pass
+            candidates.append(
+                {
+                    "type": "message_string",
+                    "index": msg_idx,
+                    "is_output_item": False,
+                    "text_len": len(content),
+                    "output_floor_bytes": None,
+                    "passes_output_floor": None,
+                    "detected_content_type": detected_content_type,
+                    "detected_confidence": detected_confidence,
+                    "compressor_route": compressor_route,
+                    "content_threshold_bytes": content_threshold_bytes,
+                    "passes_content_threshold": passes_content_threshold,
+                }
+            )
+        elif isinstance(content, list):
+            best_text_len: int | None = None
+            best_part_type: str | None = None
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                part_type = str(part.get("type") or "")
+                if part_type in ("input_text", "output_text", "text"):
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        best_text_len = len(text)
+                        best_part_type = part_type
+                        detected_content_type: str | None = None
+                        detected_confidence: float | None = None
+                        compressor_route: str | None = None
+                        content_threshold_bytes: int | None = None
+                        passes_content_threshold: bool | None = None
+                        try:
+                            from headroom.transforms.content_detector import detect_content_type
+
+                            detected = detect_content_type(text)
+                            detected_content_type = detected.content_type.value
+                            detected_confidence = round(float(detected.confidence), 4)
+                            compressor_route = _responses_compressor_route(
+                                detected_content_type
+                            )
+                            content_threshold_bytes = _responses_content_threshold_bytes(
+                                detected_content_type
+                            )
+                            passes_content_threshold = (
+                                best_text_len >= content_threshold_bytes
+                                if isinstance(content_threshold_bytes, int)
+                                else None
+                            )
+                        except Exception:
+                            pass
+                        break
+            candidates.append(
+                {
+                    "type": f"message_{best_part_type or 'no_text_part'}",
+                    "index": msg_idx,
+                    "is_output_item": False,
+                    "text_len": best_text_len,
+                    "output_floor_bytes": None,
+                    "passes_output_floor": None,
+                    "detected_content_type": detected_content_type,
+                    "detected_confidence": detected_confidence,
+                    "compressor_route": compressor_route,
+                    "content_threshold_bytes": content_threshold_bytes,
+                    "passes_content_threshold": passes_content_threshold,
+                }
+            )
+
+    if not candidates:
+        reason_hint = "no_live_zone_candidates"
+    elif output_candidates > 0 and output_candidates_passing_floor == 0:
+        reason_hint = "all_output_candidates_below_2k_floor"
+    else:
+        reason_hint = "eligible_candidates_present; no-op likely tokenizer_reject_or_noncompressible"
+
+    return {
+        "items_present": True,
+        "items_source_field": source_field,
+        "items_total": len(items),
+        "live_zone_indices": latest_idx,
+        "candidate_count": len(candidates),
+        "output_candidates": output_candidates,
+        "output_candidates_passing_floor": output_candidates_passing_floor,
+        "reason_hint": reason_hint,
+        "candidates": candidates,
+    }
+
 
 def _decode_openai_bearer_payload(headers: dict[str, str]) -> dict[str, Any] | None:
     """Best-effort decode of an OpenAI OAuth bearer token payload.
@@ -1310,9 +1986,9 @@ class OpenAIHandlerMixin:
                     detail=f"Rate limited. Retry after {wait_seconds:.1f}s",
                 )
 
-        # Token counting on converted messages
+        # Token counting on the actual Responses payload.
         tokenizer = get_tokenizer(model)
-        original_tokens = tokenizer.count_messages(messages)
+        original_tokens = _count_openai_responses_tokens(body, tokenizer)
 
         # PR-C5: Python compression on /v1/responses is retired — the Rust
         # handler at crates/headroom-proxy/src/handlers/responses.rs is the
@@ -1321,6 +1997,7 @@ class OpenAIHandlerMixin:
         optimized_messages = messages
         optimized_tokens = original_tokens
         tokens_saved = 0
+        responses_compression_tokens_saved_estimate = 0
         transforms_applied: list[str] = []
         optimization_latency = (time.time() - start_time) * 1000
 
@@ -1488,10 +2165,26 @@ class OpenAIHandlerMixin:
         # CompressionPolicy resolve at request entry).
         if self.config.optimize:
             try:
-                from headroom._core import (
-                    compress_openai_responses_live_zone as _rust_compress_responses,
-                )
+                _rust_compress_responses = _get_rust_responses_compressor()
+                if not callable(_rust_compress_responses):
+                    raise ImportError("responses compressor export unavailable in headroom._core")
 
+                _dbg = _responses_live_zone_debug_summary(body)
+                _dbg_v2 = _responses_live_zone_debug_hints(body)
+                logger.info(
+                    "[RESPDBG_V1][%s] pre-compress auth_mode=%s model=%s summary=%s",
+                    request_id,
+                    auth_mode.value,
+                    model,
+                    _dbg,
+                )
+                logger.info(
+                    "[RESPDBG_V2][%s] pre-compress auth_mode=%s model=%s details=%s",
+                    request_id,
+                    auth_mode.value,
+                    model,
+                    _dbg_v2,
+                )
                 _input_bytes = json.dumps(body).encode("utf-8")
                 _new_bytes, _modified = _rust_compress_responses(
                     _input_bytes,
@@ -1501,11 +2194,79 @@ class OpenAIHandlerMixin:
                 if _modified:
                     body = json.loads(_new_bytes)
                     transforms_applied = list(transforms_applied) + ["openai_responses_live_zone"]
+                    try:
+                        optimized_tokens = _count_openai_responses_tokens(body, tokenizer)
+                        responses_compression_tokens_saved_estimate = max(
+                            original_tokens - optimized_tokens,
+                            0,
+                        )
+                        tokens_saved = responses_compression_tokens_saved_estimate
+                    except Exception:
+                        optimized_tokens = original_tokens
+                        responses_compression_tokens_saved_estimate = 0
+                        tokens_saved = 0
                     logger.info(
                         f"[{request_id}] /v1/responses compressed "
                         f"{len(_input_bytes):,}→{len(_new_bytes):,} bytes "
                         f"(auth_mode={auth_mode.value})"
                     )
+                    logger.info(
+                        "[RESPDBG_V1][%s] post-compress modified=true bytes_before=%s bytes_after=%s",
+                        request_id,
+                        len(_input_bytes),
+                        len(_new_bytes),
+                    )
+                    logger.info(
+                        "[RESPDBG_V2][%s] post-compress modified=true bytes_delta=%s ratio=%.6f tokens_before=%s tokens_after=%s tokens_saved_est=%s",
+                        request_id,
+                        len(_input_bytes) - len(_new_bytes),
+                        (len(_new_bytes) / len(_input_bytes)) if len(_input_bytes) else 1.0,
+                        original_tokens,
+                        optimized_tokens,
+                        responses_compression_tokens_saved_estimate,
+                    )
+                else:
+                    logger.info(
+                        "[RESPDBG_V1][%s] post-compress modified=false bytes_before=%s bytes_after=%s",
+                        request_id,
+                        len(_input_bytes),
+                        len(_new_bytes),
+                    )
+                    logger.info(
+                        "[RESPDBG_V2][%s] post-compress modified=false reason_hint=%s candidates=%s",
+                        request_id,
+                        _dbg_v2.get("reason_hint"),
+                        _dbg_v2.get("candidates"),
+                    )
+
+                    py_body, py_details, py_tokens_saved = _compress_responses_plain_text_live_zone(
+                        body=body,
+                        model=model,
+                        pipeline=self.openai_pipeline,
+                        tokenizer=tokenizer,
+                    )
+                    if py_details and py_tokens_saved > 0:
+                        body = py_body
+                        transforms_applied = list(transforms_applied) + [
+                            "openai_responses_live_zone_pytext"
+                        ]
+                        try:
+                            optimized_tokens = _count_openai_responses_tokens(body, tokenizer)
+                            responses_compression_tokens_saved_estimate = max(
+                                original_tokens - optimized_tokens,
+                                py_tokens_saved,
+                                0,
+                            )
+                            tokens_saved = responses_compression_tokens_saved_estimate
+                        except Exception:
+                            optimized_tokens = max(original_tokens - py_tokens_saved, 0)
+                            responses_compression_tokens_saved_estimate = py_tokens_saved
+                            tokens_saved = py_tokens_saved
+                        logger.info(
+                            "[RESPDBG_V2][%s] python-fallback modified=true details=%s",
+                            request_id,
+                            py_details,
+                        )
             except Exception as _e:
                 logger.warning(
                     f"[{request_id}] /v1/responses compression failed; "
@@ -1621,6 +2382,9 @@ class OpenAIHandlerMixin:
                         logger.warning(
                             f"[{request_id}] Memory tool handling failed (responses): {e}"
                         )
+
+                if responses_compression_tokens_saved_estimate > 0:
+                    tokens_saved = max(tokens_saved, responses_compression_tokens_saved_estimate)
 
                 if self.cost_tracker:
                     self.cost_tracker.record_tokens(model, tokens_saved, total_input_tokens)
@@ -2093,9 +2857,11 @@ class OpenAIHandlerMixin:
             # session.
             if self.config.optimize:
                 try:
-                    from headroom._core import (
-                        compress_openai_responses_live_zone as _rust_compress_responses,
-                    )
+                    _rust_compress_responses = _get_rust_responses_compressor()
+                    if not callable(_rust_compress_responses):
+                        raise ImportError(
+                            "responses compressor export unavailable in headroom._core"
+                        )
 
                     _ws_auth_mode = classify_auth_mode(ws_headers)
                     try:
@@ -2109,6 +2875,19 @@ class OpenAIHandlerMixin:
                         )
                         _inner = _send_body["response"] if _wrapped else _send_body
                         _model = (_inner.get("model") if isinstance(_inner, dict) else None) or ""
+                        _ws_dbg_v2 = (
+                            _responses_live_zone_debug_hints(_inner)
+                            if isinstance(_inner, dict)
+                            else {"items_present": False, "reason_hint": "non_dict_inner_body"}
+                        )
+                        logger.info(
+                            "[RESPDBG_V2][%s] ws pre-compress auth_mode=%s model=%s wrapped=%s details=%s",
+                            request_id,
+                            _ws_auth_mode.value,
+                            _model,
+                            _wrapped,
+                            _ws_dbg_v2,
+                        )
 
                         _inner_bytes = json.dumps(_inner).encode("utf-8")
                         _new_bytes, _modified = _rust_compress_responses(
@@ -2122,6 +2901,19 @@ class OpenAIHandlerMixin:
                             except json.JSONDecodeError:
                                 _new_inner = None
                             if isinstance(_new_inner, dict):
+                                try:
+                                    from headroom.tokenizers import get_tokenizer as _get_tok
+
+                                    _tok = _get_tok(_model or "unknown")
+                                    _tokens_before = _tok.count_text(
+                                        _inner_bytes.decode("utf-8", "ignore")
+                                    )
+                                    _tokens_after = _tok.count_text(
+                                        _new_bytes.decode("utf-8", "ignore")
+                                    )
+                                    tokens_saved = max(_tokens_before - _tokens_after, 0)
+                                except Exception:
+                                    tokens_saved = 0
                                 if _wrapped:
                                     _send_body["response"] = _new_inner
                                 else:
@@ -2132,6 +2924,22 @@ class OpenAIHandlerMixin:
                                     f"{len(_inner_bytes):,}→{len(_new_bytes):,} bytes "
                                     f"(auth_mode={_ws_auth_mode.value})"
                                 )
+                                logger.info(
+                                    "[RESPDBG_V2][%s] ws post-compress modified=true bytes_delta=%s ratio=%.6f tokens_saved_est=%s",
+                                    request_id,
+                                    len(_inner_bytes) - len(_new_bytes),
+                                    (len(_new_bytes) / len(_inner_bytes))
+                                    if len(_inner_bytes)
+                                    else 1.0,
+                                    tokens_saved,
+                                )
+                        else:
+                            logger.info(
+                                "[RESPDBG_V2][%s] ws post-compress modified=false reason_hint=%s candidates=%s",
+                                request_id,
+                                _ws_dbg_v2.get("reason_hint"),
+                                _ws_dbg_v2.get("candidates"),
+                            )
                 except Exception as _ce:
                     logger.warning(
                         f"[{request_id}] WS /v1/responses compression failed; "

@@ -29,7 +29,8 @@ use headroom_core::transforms::tag_protector::{
 };
 use headroom_core::transforms::{
     compress_openai_responses_live_zone as rust_compress_openai_responses_live_zone,
-    detect as rust_detect_chain, is_json_array_of_dicts as rust_is_json_array_of_dicts,
+    detect as rust_detect_chain, is_diff as rust_is_diff,
+    is_json_array_of_dicts as rust_is_json_array_of_dicts, magika_detect as rust_magika_detect,
     AuthMode as RustLiveZoneAuthMode, ContentType as RustContentType,
     DetectionResult as RustDetectionResult, DiffCompressionResult, DiffCompressor,
     DiffCompressorConfig, DiffCompressorStats, LiveZoneOutcome,
@@ -926,6 +927,110 @@ fn detect_content_type(py: Python<'_>, content: &str) -> PyDetectionResult {
     }
 }
 
+/// Verbose detector trace for debugging router decisions.
+///
+/// Returns a dict with:
+/// - `content_type`: final chain output (`json_array|source_code|diff|html|text`)
+/// - `path`: detector path (`empty_input` / `tier1_magika_hit` / ...)
+/// - `tier1_status`: `hit|plain_text|error|skipped_empty`
+/// - `tier1_type`: tier-1 type when available
+/// - `tier1_error`: tier-1 error text (if any)
+/// - `tier2_checked`: whether unidiff tier ran
+/// - `tier2_is_diff`: whether unidiff matched
+/// - `confidence`: fixed `1.0` (matches production shim)
+#[pyfunction]
+fn detect_content_type_debug(py: Python<'_>, content: &str) -> Py<PyDict> {
+    let owned = content.to_string();
+    let (final_type, path, tier1_status, tier1_type, tier1_error, tier2_checked, tier2_is_diff) =
+        py.allow_threads(move || {
+            if owned.is_empty() {
+                return (
+                    RustContentType::PlainText,
+                    "empty_input".to_string(),
+                    "skipped_empty".to_string(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                );
+            }
+
+            match rust_magika_detect(&owned) {
+                Ok(RustContentType::PlainText) => {
+                    let tier2_hit = rust_is_diff(&owned);
+                    if tier2_hit {
+                        (
+                            RustContentType::GitDiff,
+                            "tier1_magika_plain_text -> tier2_unidiff_hit -> final_diff"
+                                .to_string(),
+                            "plain_text".to_string(),
+                            RustContentType::PlainText.as_str().to_string(),
+                            String::new(),
+                            true,
+                            true,
+                        )
+                    } else {
+                        (
+                            RustContentType::PlainText,
+                            "tier1_magika_plain_text -> tier2_unidiff_miss -> final_plain_text"
+                                .to_string(),
+                            "plain_text".to_string(),
+                            RustContentType::PlainText.as_str().to_string(),
+                            String::new(),
+                            true,
+                            false,
+                        )
+                    }
+                }
+                Ok(content_type) => (
+                    content_type,
+                    format!("tier1_magika_hit({}) -> final", content_type.as_str()),
+                    "hit".to_string(),
+                    content_type.as_str().to_string(),
+                    String::new(),
+                    false,
+                    false,
+                ),
+                Err(e) => {
+                    let tier2_hit = rust_is_diff(&owned);
+                    if tier2_hit {
+                        (
+                            RustContentType::GitDiff,
+                            "tier1_magika_error -> tier2_unidiff_hit -> final_diff".to_string(),
+                            "error".to_string(),
+                            String::new(),
+                            e.to_string(),
+                            true,
+                            true,
+                        )
+                    } else {
+                        (
+                            RustContentType::PlainText,
+                            "tier1_magika_error -> tier2_unidiff_miss -> final_plain_text"
+                                .to_string(),
+                            "error".to_string(),
+                            String::new(),
+                            e.to_string(),
+                            true,
+                            false,
+                        )
+                    }
+                }
+            }
+        });
+
+    let dict = PyDict::new_bound(py);
+    dict.set_item("content_type", final_type.as_str()).unwrap();
+    dict.set_item("confidence", 1.0_f64).unwrap();
+    dict.set_item("path", path).unwrap();
+    dict.set_item("tier1_status", tier1_status).unwrap();
+    dict.set_item("tier1_type", tier1_type).unwrap();
+    dict.set_item("tier1_error", tier1_error).unwrap();
+    dict.set_item("tier2_checked", tier2_checked).unwrap();
+    dict.set_item("tier2_is_diff", tier2_is_diff).unwrap();
+    dict.unbind()
+}
+
 /// Quick check: is `content` a JSON array of dictionaries (the format
 /// `SmartCrusher` natively handles)?
 #[pyfunction]
@@ -1551,6 +1656,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_html_tag, m)?)?;
     m.add_function(wrap_pyfunction!(known_html_tag_names, m)?)?;
     m.add_function(wrap_pyfunction!(detect_content_type, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_content_type_debug, m)?)?;
     m.add_function(wrap_pyfunction!(is_json_array_of_dicts, m)?)?;
     m.add_function(wrap_pyfunction!(score_line, m)?)?;
     m.add_function(wrap_pyfunction!(content_has_error_indicators, m)?)?;

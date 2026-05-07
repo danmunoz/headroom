@@ -104,14 +104,9 @@ class StreamingMixin:
                             usage["output_tokens"] = delta_usage.get("output_tokens", 0)
 
                 elif provider == "openai":
-                    # OpenAI sends usage in final chunk (when stream_options.include_usage=true)
-                    chunk_usage = data.get("usage")
-                    if chunk_usage:
-                        usage["input_tokens"] = chunk_usage.get("prompt_tokens", 0)
-                        usage["output_tokens"] = chunk_usage.get("completion_tokens", 0)
-                        # OpenAI has cached tokens in prompt_tokens_details
-                        details = chunk_usage.get("prompt_tokens_details") or {}
-                        usage["cache_read_input_tokens"] = details.get("cached_tokens", 0)
+                    openai_usage = self._extract_openai_usage(data)
+                    if openai_usage:
+                        usage.update(openai_usage)
 
                 elif provider == "gemini":
                     # Gemini sends usageMetadata in each streaming chunk
@@ -199,12 +194,9 @@ class StreamingMixin:
                         usage_found["output_tokens"] = delta_usage.get("output_tokens", 0)
 
             elif provider == "openai":
-                chunk_usage = data.get("usage")
-                if chunk_usage:
-                    usage_found["input_tokens"] = chunk_usage.get("prompt_tokens", 0)
-                    usage_found["output_tokens"] = chunk_usage.get("completion_tokens", 0)
-                    details = chunk_usage.get("prompt_tokens_details") or {}
-                    usage_found["cache_read_input_tokens"] = details.get("cached_tokens", 0)
+                openai_usage = self._extract_openai_usage(data)
+                if openai_usage:
+                    usage_found.update(openai_usage)
 
             elif provider == "gemini":
                 usage_meta = data.get("usageMetadata")
@@ -216,6 +208,48 @@ class StreamingMixin:
                     )
 
         return usage_found if usage_found else None
+
+    @staticmethod
+    def _extract_openai_usage(data: dict[str, Any]) -> dict[str, int] | None:
+        """Extract usage across OpenAI stream event shapes.
+
+        Supports both:
+        1) Chat Completions SSE final chunk:
+           {"usage": {"prompt_tokens": ..., "completion_tokens": ...}}
+        2) Responses/Codex SSE completion event:
+           {"type":"response.completed","response":{"usage":{"input_tokens": ...,
+             "output_tokens": ...}}}
+        """
+        usage_obj = data.get("usage")
+        if not isinstance(usage_obj, dict):
+            resp = data.get("response")
+            if isinstance(resp, dict):
+                nested = resp.get("usage")
+                if isinstance(nested, dict):
+                    usage_obj = nested
+
+        if not isinstance(usage_obj, dict):
+            return None
+
+        input_tokens = usage_obj.get("prompt_tokens")
+        if input_tokens is None:
+            input_tokens = usage_obj.get("input_tokens", 0)
+
+        output_tokens = usage_obj.get("completion_tokens")
+        if output_tokens is None:
+            output_tokens = usage_obj.get("output_tokens", 0)
+
+        details = usage_obj.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            details = usage_obj.get("input_tokens_details")
+            if not isinstance(details, dict):
+                details = {}
+
+        return {
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "cache_read_input_tokens": int(details.get("cached_tokens", 0) or 0),
+        }
 
     def _parse_sse_to_response(self, sse_data: str, provider: str) -> dict[str, Any] | None:
         """Parse SSE data to reconstruct the API response JSON.
@@ -543,7 +577,13 @@ class StreamingMixin:
         cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
         cache_write_5m_tokens = stream_state["cache_creation_ephemeral_5m_input_tokens"] or 0
         cache_write_1h_tokens = stream_state["cache_creation_ephemeral_1h_input_tokens"] or 0
-        uncached_input_tokens = max(optimized_tokens - cache_read_tokens - cache_write_tokens, 0)
+        recorded_input_tokens = optimized_tokens
+        if provider == "openai" and isinstance(stream_state.get("input_tokens"), int):
+            recorded_input_tokens = max(int(stream_state["input_tokens"]), 0)
+        uncached_input_tokens = max(
+            recorded_input_tokens - cache_read_tokens - cache_write_tokens,
+            0,
+        )
 
         num_msgs = len(body.get("messages", []))
         cache_hit_pct = (
@@ -592,7 +632,7 @@ class StreamingMixin:
             self.cost_tracker.record_tokens(
                 model,
                 tokens_saved,
-                optimized_tokens,
+                recorded_input_tokens,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 cache_write_5m_tokens=cache_write_5m_tokens,
@@ -604,7 +644,7 @@ class StreamingMixin:
             await self.metrics.record_request(
                 provider=provider,
                 model=model,
-                input_tokens=optimized_tokens,
+                input_tokens=recorded_input_tokens,
                 output_tokens=output_tokens,
                 tokens_saved=tokens_saved,
                 latency_ms=total_latency,

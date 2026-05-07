@@ -10,6 +10,8 @@ from fastapi import Request
 
 from headroom.proxy.handlers.openai import (
     OpenAIHandlerMixin,
+    _compress_responses_plain_text_live_zone,
+    _count_openai_responses_tokens,
     _resolve_codex_routing_headers,
 )
 
@@ -101,7 +103,11 @@ def test_resolve_codex_routing_ignores_invalid_jwt_payloads():
 
 
 class _DummyMetrics:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
     async def record_request(self, **kwargs):  # noqa: ANN003
+        self.calls.append(kwargs)
         return None
 
     async def record_failed(self, **kwargs):  # noqa: ANN003
@@ -109,8 +115,11 @@ class _DummyMetrics:
 
 
 class _DummyTokenizer:
+    def count_text(self, text):
+        return len(text)
+
     def count_messages(self, messages):
-        return len(messages)
+        return sum(self.count_text(message.get("content", "")) for message in messages)
 
 
 class _ResponseStub:
@@ -150,6 +159,7 @@ class _DummyOpenAIHandler(OpenAIHandlerMixin):
         )
         self.captured_request: tuple[str, str, dict, dict] | None = None
         self.captured_stream_request: tuple[str, dict, dict] | None = None
+        self.captured_stream_metrics: tuple[int, int, int] | None = None
 
     async def _next_request_id(self) -> str:
         return "req-1"
@@ -186,6 +196,11 @@ class _DummyOpenAIHandler(OpenAIHandlerMixin):
         **kwargs,
     ):
         self.captured_stream_request = (url, headers, body)
+        self.captured_stream_metrics = (
+            original_tokens,
+            optimized_tokens,
+            tokens_saved,
+        )
         return SimpleNamespace(
             status_code=200,
             url=url,
@@ -246,6 +261,37 @@ def test_handle_openai_responses_routes_chatgpt_auth_to_backend_api(monkeypatch)
     assert response.status_code == 200
 
 
+def test_count_openai_responses_tokens_includes_list_input_outputs():
+    tokenizer = _DummyTokenizer()
+    total = _count_openai_responses_tokens(
+        {
+            "instructions": "sys",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+                {
+                    "type": "function_call_output",
+                    "output": "tool output",
+                },
+                {
+                    "type": "function_call",
+                    "name": "read_file",
+                    "arguments": '{"path":"README.md"}',
+                    "call_id": "call_123",
+                },
+            ],
+        },
+        tokenizer,
+    )
+
+    assert total == len("sys") + len("user") + len("hello") + len("tool output") + len(
+        "read_file"
+    ) + len('{"path":"README.md"}') + len("call_123")
+
+
 def test_handle_openai_responses_stream_skips_python_compression(monkeypatch):
     """PR-C5: Python no longer compresses /v1/responses (Rust handles it
     natively). The streaming forward path must still fire — only the
@@ -276,6 +322,182 @@ def test_handle_openai_responses_stream_skips_python_compression(monkeypatch):
     assert handler.captured_stream_request is not None
     assert handler.openai_pipeline.apply.call_count == 0
     assert handler.captured_stream_request[2]["stream"] is True
+
+
+def test_handle_openai_responses_stream_propagates_compression_savings(monkeypatch):
+    request = _build_request(
+        {
+            "model": "gpt-5.4",
+            "stream": True,
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "output": "tool output tool output tool output",
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+            ],
+        },
+        {"Authorization": "Bearer sk-test"},
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+
+    compressed_body = {
+        "model": "gpt-5.4",
+        "stream": True,
+        "input": [
+            {
+                "type": "function_call_output",
+                "output": "tool output",
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            },
+        ],
+    }
+
+    monkeypatch.setattr("headroom.tokenizers.get_tokenizer", lambda model: _DummyTokenizer())
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.openai._get_rust_responses_compressor",
+        lambda: (lambda body, auth_mode, model: (json.dumps(compressed_body).encode("utf-8"), True)),
+    )
+
+    response = anyio.run(handler.handle_openai_responses, request)
+
+    assert response.status_code == 200
+    assert handler.captured_stream_metrics is not None
+    original_tokens, optimized_tokens, tokens_saved = handler.captured_stream_metrics
+    assert original_tokens > optimized_tokens
+    assert tokens_saved == original_tokens - optimized_tokens
+
+
+def test_responses_plain_text_live_zone_fallback_compresses_latest_output(monkeypatch):
+    class _Router:
+        def compress(self, content: str, context: str = ""):
+            assert context == "summarize the tool output"
+            return SimpleNamespace(
+                compressed="compressed tool output",
+                strategy_used=SimpleNamespace(value="kompress"),
+            )
+
+    body = {
+        "model": "gpt-5.4",
+        "input": [
+            {
+                "type": "function_call_output",
+                "output": "old output",
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "summarize the tool output"}],
+            },
+            {
+                "type": "function_call_output",
+                "output": "x" * 4500,
+            },
+        ],
+    }
+    tokenizer = _DummyTokenizer()
+
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.openai._get_pipeline_content_router",
+        lambda pipeline: _Router(),
+    )
+
+    class _Detected:
+        def __init__(self, content_type: str):
+            self.content_type = SimpleNamespace(value=content_type)
+
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.openai.detect_content_type",
+        None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "headroom.transforms.content_detector.detect_content_type",
+        lambda text: _Detected("text"),
+    )
+
+    new_body, details, total_saved = _compress_responses_plain_text_live_zone(
+        body=body,
+        model="gpt-5.4",
+        pipeline=SimpleNamespace(transforms=[]),
+        tokenizer=tokenizer,
+    )
+
+    assert new_body["input"][0]["output"] == "old output"
+    assert new_body["input"][2]["output"] == "compressed tool output"
+    assert len(details) == 1
+    assert details[0]["type"] == "function_call_output"
+    assert details[0]["strategy"] == "kompress"
+    assert details[0]["threshold_bytes_used"] == 819
+    assert total_saved == len("x" * 4500) - len("compressed tool output")
+
+
+def test_handle_openai_responses_stream_falls_back_to_python_plain_text_compression(monkeypatch):
+    request = _build_request(
+        {
+            "model": "gpt-5.4",
+            "stream": True,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "summarize the tool output"}],
+                },
+                {
+                    "type": "function_call_output",
+                    "output": "x" * 4500,
+                },
+            ],
+        },
+        {"Authorization": "Bearer sk-test"},
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+
+    class _Router:
+        def compress(self, content: str, context: str = ""):
+            return SimpleNamespace(
+                compressed="compressed tool output",
+                strategy_used=SimpleNamespace(value="kompress"),
+            )
+
+    class _Detected:
+        def __init__(self, content_type: str):
+            self.content_type = SimpleNamespace(value=content_type)
+
+    monkeypatch.setattr("headroom.tokenizers.get_tokenizer", lambda model: _DummyTokenizer())
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.openai._get_rust_responses_compressor",
+        lambda: (lambda body, auth_mode, model: (body, False)),
+    )
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.openai._get_pipeline_content_router",
+        lambda pipeline: _Router(),
+    )
+    monkeypatch.setattr(
+        "headroom.transforms.content_detector.detect_content_type",
+        lambda text: _Detected("text"),
+    )
+
+    response = anyio.run(handler.handle_openai_responses, request)
+
+    assert response.status_code == 200
+    assert handler.captured_stream_request is not None
+    _, _, body = handler.captured_stream_request
+    assert body["input"][1]["output"] == "compressed tool output"
+    assert handler.captured_stream_metrics is not None
+    original_tokens, optimized_tokens, tokens_saved = handler.captured_stream_metrics
+    assert original_tokens > optimized_tokens
+    assert tokens_saved == original_tokens - optimized_tokens
 
 
 def test_handle_openai_responses_memory_timeout_fails_open(monkeypatch):

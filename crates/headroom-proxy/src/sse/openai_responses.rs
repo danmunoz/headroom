@@ -362,15 +362,30 @@ impl ResponseState {
 
     fn on_response_completed(&mut self, v: &Value) -> Result<(), StateError> {
         self.status = StreamStatus::Completed;
-        if let Some(resp) = v.get("response") {
-            if let Some(usage) = resp.get("usage") {
-                if !usage.is_null() {
-                    self.usage = Some(usage.clone());
-                }
-            }
+        if let Some(usage) = extract_openai_completed_usage(v) {
+            self.usage = Some(usage);
         }
         Ok(())
     }
+}
+
+fn extract_openai_completed_usage(v: &Value) -> Option<Value> {
+    // Responses/Codex canonical shape.
+    if let Some(resp) = v.get("response") {
+        if let Some(usage) = resp.get("usage") {
+            if usage.is_object() {
+                return Some(usage.clone());
+            }
+        }
+    }
+
+    // Compatibility fallback: some upstream adapters flatten usage at
+    // top-level (`{"type":"response.completed","usage":{...}}`).
+    let usage = v.get("usage")?;
+    if usage.is_object() {
+        return Some(usage.clone());
+    }
+    None
 }
 
 fn parse_json(data: &bytes::Bytes) -> Result<Value, StateError> {

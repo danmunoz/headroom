@@ -177,3 +177,28 @@ def test_check_rust_core_returns_loaded_when_extension_present(
     status, error = server._check_rust_core()
     assert status == "loaded"
     assert error is None
+
+
+def test_proxy_starts_when_required_symbol_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If module imports but required export missing, startup stays compatible."""
+    from headroom.proxy import server
+
+    monkeypatch.delenv("HEADROOM_REQUIRE_RUST_CORE", raising=False)
+
+    import sys
+    import types
+
+    sys.modules.pop("headroom._core", None)
+    fake = types.ModuleType("headroom._core")
+    fake.hello = lambda: "headroom-core"
+    # Intentionally omit `compress_openai_responses_live_zone`
+    sys.modules["headroom._core"] = fake
+
+    try:
+        status, error = server._check_rust_core()
+        assert status == "loaded"
+        assert error is None
+    finally:
+        sys.modules.pop("headroom._core", None)

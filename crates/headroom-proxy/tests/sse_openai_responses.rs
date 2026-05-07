@@ -224,3 +224,33 @@ fn minimal_upstream_response_pr_c4() {
     // machine status. Genuine completion goes through `response.completed`.
     assert_eq!(s.status, StreamStatus::Open);
 }
+
+#[test]
+fn response_completed_usage_flat_top_level_fallback() {
+    let mut s = ResponseState::new();
+    let raw = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_flat\",\"model\":\"gpt-5\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n\n",
+    );
+    run(&mut s, raw.as_bytes());
+    assert_eq!(s.status, StreamStatus::Completed);
+    assert_eq!(s.usage.as_ref().and_then(|u| u.get(\"input_tokens\")).and_then(|v| v.as_i64()), Some(7));
+    assert_eq!(s.usage.as_ref().and_then(|u| u.get(\"output_tokens\")).and_then(|v| v.as_i64()), Some(3));
+}
+
+#[test]
+fn response_completed_prefers_nested_response_usage() {
+    let mut s = ResponseState::new();
+    let raw = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_nested\",\"model\":\"gpt-5\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"response\":{\"id\":\"resp_nested\",\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\n",
+    );
+    run(&mut s, raw.as_bytes());
+    assert_eq!(s.status, StreamStatus::Completed);
+    assert_eq!(s.usage.as_ref().and_then(|u| u.get(\"input_tokens\")).and_then(|v| v.as_i64()), Some(9));
+    assert_eq!(s.usage.as_ref().and_then(|u| u.get(\"output_tokens\")).and_then(|v| v.as_i64()), Some(4));
+}
